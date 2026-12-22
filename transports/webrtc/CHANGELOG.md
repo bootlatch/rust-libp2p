@@ -1,5 +1,8 @@
 ## 0.11.0-alpha
 
+- Give the data channel of the handshake 30 s to open instead of 10 s, and end the handshake as soon as ICE has failed.
+  See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
+
 - Close a connection whose peer connection has failed, about 15 s after the last packet of the remote.
   See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
 
