@@ -1,5 +1,8 @@
 ## 0.11.0-alpha
 
+- Close a connection whose peer connection has failed, about 15 s after the last packet of the remote.
+  See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
+
 - Register the data channel handler before the handshake, so that a stream the remote opens early is not lost.
   See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
 
