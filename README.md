@@ -58,3 +58,9 @@ ignored it from then on unless a connection was registered for it, so a failed o
 handshake shut the address out until the listener was closed. Test:
 `an_address_is_accepted_again_after_its_handshake_ended` in `src/tokio/transport.rs`. Not proposed
 upstream yet.
+
+A ninth change does the same for an address that ICE had already answered. Closing the connection
+emptied its list of addresses before the mux went through that list, so the mux kept passing the
+address's packets to the closed connection until the listener was closed. The mux now removes them by
+the connection's key. Test: `an_address_is_reported_again_after_its_connection_closed` in
+`src/tokio/udp_mux.rs`. Not proposed upstream yet.

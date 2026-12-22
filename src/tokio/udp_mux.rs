@@ -245,6 +245,12 @@ impl UDPMuxNewAddr {
             if let Poll::Ready(Some(((conn, addr), response))) =
                 self.registration_command.poll_next_unpin(cx)
             {
+                // Closed in the meantime: nothing would take the address off the map again.
+                if conn.is_closed() {
+                    let _ = response.send(());
+                    continue;
+                }
+
                 let key = conn.key();
 
                 self.address_map
@@ -343,11 +349,11 @@ impl UDPMuxNewAddr {
                 // Pion's ice implementation has both `RemoveConnByFrag` and `RemoveConn`, but since
                 // `conns` is keyed on `ufrag` their implementation is equivalent.
 
-                if let Some(removed_conn) = self.conns.remove(&ufrag) {
-                    for address in removed_conn.get_addresses() {
-                        self.address_map.remove(&address);
-                    }
-                }
+                // By key, not by the connection's list of addresses: closing it has emptied the
+                // list. An address left here would be shut out until the listener is closed,
+                // since its packets would go on to the closed connection.
+                self.conns.remove(&ufrag);
+                self.address_map.retain(|_, conn| conn.key() != ufrag);
 
                 let _ = response.send(());
 
@@ -639,4 +645,51 @@ fn username_from_stun_message(buffer: &[u8]) -> Result<String, Error> {
 enum ConnQueryError {
     #[error("ufrag is already taken (associated_addrs={associated_addrs:?})")]
     UfragAlreadyTaken { associated_addrs: Vec<SocketAddr> },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, time::Duration};
+
+    use super::*;
+
+    /// Runs `fut` while the mux is polled; no address may be reported meanwhile.
+    async fn while_polled<T>(mux: &mut UDPMuxNewAddr, fut: impl Future<Output = T>) -> T {
+        tokio::select! {
+            event = poll_fn(|cx| mux.poll(cx)) => panic!("unexpected {event:?}"),
+            result = fut => result,
+        }
+    }
+
+    /// An address the mux had a connection for is reported again once that connection is closed,
+    /// as ICE does when the remote falls silent.
+    #[tokio::test]
+    async fn an_address_is_reported_again_after_its_connection_closed() {
+        let mut mux = UDPMuxNewAddr::listen_on("127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        remote.connect(mux.listen_addr()).await.unwrap();
+
+        let handle = mux.udp_mux_handle();
+        let conn = while_polled(&mut mux, handle.get_conn("first")).await;
+        let conn = conn.unwrap();
+        let answer = conn.send_to(b"answer", remote.local_addr().unwrap());
+        while_polled(&mut mux, answer).await.unwrap();
+        conn.close().await.unwrap();
+        while_polled(&mut mux, tokio::time::sleep(Duration::from_millis(100))).await;
+
+        let mut check = STUNMessage::new();
+        check
+            .build(&[
+                Box::new(stun::message::BINDING_REQUEST),
+                Box::new(stun::textattrs::Username::new(
+                    ATTR_USERNAME,
+                    "second:second".to_owned(),
+                )),
+            ])
+            .unwrap();
+        remote.send(&check.raw).await.unwrap();
+        let event = poll_fn(|cx| mux.poll(cx));
+        let event = tokio::time::timeout(Duration::from_secs(2), event).await;
+        assert!(matches!(event, Ok(UDPMuxEvent::NewAddr(_))), "{event:?}");
+    }
 }
