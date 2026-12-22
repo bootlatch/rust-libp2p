@@ -30,7 +30,7 @@ use std::{
 use async_trait::async_trait;
 use futures::{
     StreamExt,
-    channel::oneshot,
+    channel::{mpsc, oneshot},
     future::{BoxFuture, FutureExt, OptionFuture},
     stream::FuturesUnordered,
 };
@@ -57,6 +57,24 @@ pub(crate) struct NewAddr {
     pub(crate) server_ufrag: String,
     /// The remote's own ufrag (the part after `:`).
     pub(crate) client_ufrag: String,
+    /// To be kept until the handshake with this address has ended.
+    pub(crate) handshake: HandshakeGuard,
+}
+
+/// Makes the mux report an address again once the handshake it started has ended, however that
+/// was. Without it, one packet from an address, possibly a forged one, would shut that address
+/// out until the listener is closed.
+#[derive(Debug)]
+pub(crate) struct HandshakeGuard {
+    addr: SocketAddr,
+    ended: mpsc::UnboundedSender<SocketAddr>,
+}
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        // Fails only when the mux is gone.
+        let _ = self.ended.unbounded_send(self.addr);
+    }
 }
 
 /// An event emitted by [`UDPMuxNewAddr`] when it's polled.
@@ -83,8 +101,15 @@ pub(crate) struct UDPMuxNewAddr {
     /// Maps from socket address to the underlying connection.
     address_map: HashMap<SocketAddr, UDPMuxConn>,
 
-    /// Set of the new addresses to avoid sending the same address multiple times.
+    /// Set of the new addresses to avoid sending the same address multiple times. An address
+    /// leaves it when a connection registers for it or its handshake ends.
     new_addrs: HashSet<SocketAddr>,
+
+    /// Addresses whose handshake has ended, see [`HandshakeGuard`].
+    ended_handshakes: (
+        mpsc::UnboundedSender<SocketAddr>,
+        mpsc::UnboundedReceiver<SocketAddr>,
+    ),
 
     /// `true` when UDP mux is closed.
     is_closed: bool,
@@ -122,6 +147,7 @@ impl UDPMuxNewAddr {
             conns: HashMap::default(),
             address_map: HashMap::default(),
             new_addrs: HashSet::default(),
+            ended_handshakes: mpsc::unbounded(),
             is_closed: false,
             send_buffer: None,
             close_futures: FuturesUnordered::default(),
@@ -236,6 +262,12 @@ impl UDPMuxNewAddr {
 
                 let _ = response.send(());
 
+                continue;
+            }
+
+            // => Forget an address whose handshake has ended
+            if let Poll::Ready(Some(addr)) = self.ended_handshakes.1.poll_next_unpin(cx) {
+                self.new_addrs.remove(&addr);
                 continue;
             }
 
@@ -375,6 +407,10 @@ impl UDPMuxNewAddr {
                                                         addr,
                                                         server_ufrag,
                                                         client_ufrag,
+                                                        handshake: HandshakeGuard {
+                                                            addr,
+                                                            ended: self.ended_handshakes.0.clone(),
+                                                        },
                                                     },
                                                 ));
                                             }

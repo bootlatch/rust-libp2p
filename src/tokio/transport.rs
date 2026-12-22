@@ -335,7 +335,13 @@ impl Stream for ListenStream {
                         new_addr.server_ufrag,
                         new_addr.client_ufrag,
                         self.config.id_keys.clone(),
-                    )
+                    );
+                    let handshake = new_addr.handshake;
+                    let upgrade = async move {
+                        // Dropped with this future, also when it is never polled.
+                        let _handshake = handshake;
+                        upgrade.await
+                    }
                     .boxed();
 
                     return Poll::Ready(Some(TransportEvent::Incoming {
@@ -514,6 +520,31 @@ mod tests {
         };
         let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
         assert!(ended.is_ok(), "{before} tasks before, {} left", tasks());
+    }
+
+    /// An address whose handshake failed, or was refused before it started, can try again.
+    #[tokio::test]
+    async fn an_address_is_accepted_again_after_its_handshake_ended() {
+        let (mut transport, remote) = listener_and_remote().await;
+        // Too short a password for v2: fails at once.
+        let request = binding_request("libp2p+webrtc+v2/short:client");
+
+        remote.send(&request).await.unwrap();
+        let failed = next_upgrade(&mut transport).await.unwrap();
+        remote.send(&request).await.unwrap();
+        assert!(
+            next_upgrade(&mut transport).await.is_none(),
+            "a second handshake while the first one runs"
+        );
+        assert!(failed.await.is_err());
+
+        remote.send(&request).await.unwrap();
+        let refused = next_upgrade(&mut transport).await;
+        drop(refused.expect("no handshake after a failed one"));
+
+        remote.send(&request).await.unwrap();
+        let accepted = next_upgrade(&mut transport).await;
+        assert!(accepted.is_some(), "no handshake after a refused one");
     }
 
     #[test]

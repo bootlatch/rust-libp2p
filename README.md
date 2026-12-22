@@ -51,3 +51,10 @@ and of a `Connection` dropped without being closed (`PeerConnection` in
 called after a failed handshake: its tasks and buffers stayed, and the remote could keep using
 them. Test: `a_failed_handshake_closes_its_peer_connection` in `src/tokio/transport.rs`. Not
 proposed upstream yet.
+
+An eighth change lets an address try again once its handshake has ended (`HandshakeGuard` in
+`src/tokio/udp_mux.rs`). The UDP mux remembered every address that had sent a first packet and
+ignored it from then on unless a connection was registered for it, so a failed or refused
+handshake shut the address out until the listener was closed. Test:
+`an_address_is_accepted_again_after_its_handshake_ended` in `src/tokio/transport.rs`. Not proposed
+upstream yet.
