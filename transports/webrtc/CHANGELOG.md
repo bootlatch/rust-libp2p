@@ -1,5 +1,8 @@
 ## 0.11.0-alpha
 
+- Name the state of ICE, DTLS and SCTP in the error for a data channel that did not open in time.
+  See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
+
 - Give the data channel of the handshake 30 s to open instead of 10 s, and end the handshake as soon as ICE has failed.
   See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
 
