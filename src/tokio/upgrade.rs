@@ -49,7 +49,7 @@ use webrtc::{
 
 use crate::tokio::{
     Connection,
-    connection::{IncomingDataChannels, PeerConnectionState},
+    connection::{IncomingDataChannels, PeerConnection, PeerConnectionState},
     error::Error,
     sdp,
     sdp::random_ufrag,
@@ -224,7 +224,7 @@ async fn new_outbound_connection(
     addr: SocketAddr,
     config: RTCConfiguration,
     udp_mux: Arc<dyn UDPMux + Send + Sync>,
-) -> Result<(RTCPeerConnection, String), Error> {
+) -> Result<(PeerConnection, String), Error> {
     let ufrag = random_ufrag();
     let se = setting_engine(udp_mux, &ufrag, addr);
 
@@ -234,7 +234,7 @@ async fn new_outbound_connection(
         .new_peer_connection(config)
         .await?;
 
-    Ok((connection, ufrag))
+    Ok((PeerConnection::new(connection), ufrag))
 }
 
 #[allow(clippy::result_large_err)]
@@ -243,7 +243,7 @@ async fn new_inbound_connection(
     config: RTCConfiguration,
     udp_mux: Arc<dyn UDPMux + Send + Sync>,
     ufrag: &str,
-) -> Result<RTCPeerConnection, Error> {
+) -> Result<PeerConnection, Error> {
     let mut se = setting_engine(udp_mux, ufrag, addr);
     {
         se.set_lite(true);
@@ -261,7 +261,7 @@ async fn new_inbound_connection(
         .new_peer_connection(config)
         .await?;
 
-    Ok(connection)
+    Ok(PeerConnection::new(connection))
 }
 
 fn setting_engine(

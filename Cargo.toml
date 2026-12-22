@@ -101,7 +101,10 @@ version = "2"
 
 [dependencies.tokio]
 version = "1.53"
-features = ["net"]
+features = [
+    "net",
+    "rt",
+]
 optional = true
 default-features = false
 

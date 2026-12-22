@@ -425,12 +425,96 @@ fn parse_webrtc_listen_addr(addr: &Multiaddr) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
+    use std::{net::Ipv6Addr, time::Duration};
 
     use futures::future::poll_fn;
     use libp2p_core::Transport as _;
 
     use super::*;
+
+    /// A listener on loopback and a socket of a remote that knows its address.
+    async fn listener_and_remote() -> (Transport, tokio::net::UdpSocket) {
+        let id_keys = identity::Keypair::generate_ed25519();
+        let certificate = Certificate::generate(&mut rand::rng()).unwrap();
+        let mut transport = Transport::new(id_keys, certificate);
+        transport
+            .listen_on(
+                ListenerId::next(),
+                "/ip4/127.0.0.1/udp/0/webrtc-direct".parse().unwrap(),
+            )
+            .unwrap();
+        let listen_addr = poll_fn(|cx| Pin::new(&mut transport).poll(cx))
+            .await
+            .into_new_address()
+            .unwrap();
+        let Some(Protocol::Udp(port)) = listen_addr.iter().nth(1) else {
+            panic!("no port in {listen_addr}");
+        };
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        remote.connect(("127.0.0.1", port)).await.unwrap();
+        (transport, remote)
+    }
+
+    /// The first packet of a remote: a STUN binding request with this `USERNAME`.
+    fn binding_request(username: &str) -> Vec<u8> {
+        let mut message = stun::message::Message::new();
+        message
+            .build(&[
+                Box::new(stun::message::BINDING_REQUEST),
+                Box::new(stun::agent::TransactionId::new()),
+                Box::new(stun::textattrs::Username::new(
+                    stun::attributes::ATTR_USERNAME,
+                    username.to_owned(),
+                )),
+            ])
+            .unwrap();
+        message.raw
+    }
+
+    async fn next_upgrade(
+        transport: &mut Transport,
+    ) -> Option<<Transport as libp2p_core::Transport>::ListenerUpgrade> {
+        let event = poll_fn(|cx| Pin::new(&mut *transport).poll(cx));
+        let event = tokio::time::timeout(Duration::from_secs(2), event).await;
+        event.ok()?.into_incoming().map(|(upgrade, _)| upgrade)
+    }
+
+    /// A handshake that ends without a connection leaves nothing running.
+    #[tokio::test]
+    async fn a_failed_handshake_closes_its_peer_connection() {
+        let (mut transport, remote) = listener_and_remote().await;
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+
+        // The remote sends one packet and never answers; the swarm gives the handshake up.
+        let request = binding_request("libp2p+webrtc+v1/silent:libp2p+webrtc+v1/silent");
+        remote.send(&request).await.unwrap();
+        let mut upgrade = next_upgrade(&mut transport).await.unwrap();
+        let handshake = async {
+            tokio::select! {
+                _ = &mut upgrade => panic!("the handshake ended"),
+                _ = poll_fn(|cx| Pin::new(&mut transport).poll(cx)) => {}
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), handshake).await;
+        assert!(tasks() > before, "the handshake never started");
+        drop(upgrade);
+
+        let ended = async {
+            while tasks() > before {
+                tokio::select! {
+                    _ = poll_fn(|cx| Pin::new(&mut transport).poll(cx)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        assert!(ended.is_ok(), "{before} tasks before, {} left", tasks());
+    }
 
     #[test]
     fn missing_webrtc_protocol() {

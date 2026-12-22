@@ -19,6 +19,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
+    ops::Deref,
     pin::Pin,
     sync::{
         Arc,
@@ -52,12 +53,59 @@ use crate::tokio::{error::Error, stream, stream::Stream};
 /// See [`Connection::poll_inbound`].
 const MAX_DATA_CHANNELS_IN_FLIGHT: usize = 10;
 
+/// A peer connection that is closed when it is dropped.
+///
+/// webrtc-rs ends a peer connection only in `close()`. Dropped without it, the ICE, DTLS and SCTP
+/// tasks go on, hold what they have buffered and keep serving the remote. This covers every way
+/// a handshake can end without a [`Connection`] (an error, or the swarm dropping the upgrade),
+/// and a [`Connection`] that is dropped without being closed.
+pub(crate) struct PeerConnection {
+    /// `Some` until dropped.
+    inner: Option<RTCPeerConnection>,
+    /// Runs the closing: the drop may happen outside the runtime.
+    runtime: tokio::runtime::Handle,
+}
+
+impl PeerConnection {
+    /// Must be called within the runtime, as webrtc-rs itself needs it.
+    pub(crate) fn new(inner: RTCPeerConnection) -> Self {
+        Self {
+            inner: Some(inner),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+impl Deref for PeerConnection {
+    type Target = RTCPeerConnection;
+
+    fn deref(&self) -> &RTCPeerConnection {
+        self.inner.as_ref().expect("present until dropped")
+    }
+}
+
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        if inner.connection_state() == RTCPeerConnectionState::Closed {
+            return;
+        }
+        self.runtime.spawn(async move {
+            if let Err(e) = inner.close().await {
+                tracing::debug!("Closing a dropped peer connection failed: {e}");
+            }
+        });
+    }
+}
+
 /// A WebRTC connection, wrapping [`RTCPeerConnection`] and implementing [`StreamMuxer`] trait.
 pub struct Connection {
     /// [`RTCPeerConnection`] to the remote peer.
     ///
     /// Uses futures mutex because used in async code (see poll_outbound and poll_close).
-    peer_conn: Arc<FutMutex<RTCPeerConnection>>,
+    peer_conn: Arc<FutMutex<PeerConnection>>,
 
     /// Channel onto which incoming data channels are put.
     incoming_data_channels_rx: mpsc::Receiver<Arc<DetachedDataChannel>>,
@@ -158,7 +206,7 @@ impl Connection {
     /// Creates a new connection; `incoming` holds the data channels the remote opened before,
     /// `state` the peer connection's state, watched since before the handshake.
     pub(crate) fn new(
-        rtc_conn: RTCPeerConnection,
+        rtc_conn: PeerConnection,
         incoming: IncomingDataChannels,
         state: Arc<PeerConnectionState>,
     ) -> Self {
@@ -503,7 +551,7 @@ mod tests {
 
         // The remote's stream is open (accepted by the server) while the handshake still runs.
         open_stream(&browser, &server).await;
-        let mut connection = Connection::new(server, incoming, state);
+        let mut connection = Connection::new(PeerConnection::new(server), incoming, state);
 
         let stream = tokio::time::timeout(
             Duration::from_secs(5),
@@ -534,7 +582,7 @@ mod tests {
         let state = PeerConnectionState::watch(&server);
         connect(&browser, &server).await;
         connected(&server).await;
-        let mut connection = Connection::new(server, incoming, state);
+        let mut connection = Connection::new(PeerConnection::new(server), incoming, state);
 
         browser.close().await.unwrap();
         let ended = tokio::time::timeout(
@@ -555,7 +603,7 @@ mod tests {
         let state = PeerConnectionState::watch(&server);
         connect(&browser, &server).await;
         connected(&server).await;
-        let mut connection = Connection::new(server, incoming, state);
+        let mut connection = Connection::new(PeerConnection::new(server), incoming, state);
 
         let polled = tokio::time::timeout(
             Duration::from_secs(5),

@@ -44,3 +44,10 @@ the data channel does not open in time, instead of "see logs". That showed the h
 aura-unlock/AURA#321 was not a slow handshake: all four were `connected` and the channel's
 open was lost, a race in webrtc-rs 0.17 (webrtc-rs/webrtc#821) that AURA patches in its fork
 of `webrtc` (aura-unlock/webrtc, branch `aura/webrtc-0.17.3`).
+
+A seventh change closes the peer connection of every handshake that ends without a connection,
+and of a `Connection` dropped without being closed (`PeerConnection` in
+`src/tokio/connection.rs`). webrtc-rs ends a peer connection only in `close()`, which nothing
+called after a failed handshake: its tasks and buffers stayed, and the remote could keep using
+them. Test: `a_failed_handshake_closes_its_peer_connection` in `src/tokio/transport.rs`. Not
+proposed upstream yet.
